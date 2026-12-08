@@ -1,14 +1,11 @@
 # SPDX-FileCopyrightText: 2024 Cédric Bosdonnat <cedric.bosdonnat@gmail.com>
-#
 # SPDX-License-Identifier: MIT
-
 # -*- coding: utf-8 -*-
 
 import os
 from datetime import datetime
 
-
-# Colormap → HEX code for OsmAnd GPX
+# Colormap -> HEX code for OsmAnd GPX
 COLOR_HEX = {
     "green":  "#00AA00",
     "yellow": "#CCAA00",
@@ -23,7 +20,7 @@ COLOR_HEX = {
 
 class KmlWriter:
     """
-    Write a gas prices KML file for Organic Maps / OsmAnd.
+    Genera un file KML per Organic Maps / OsmAnd.
     """
 
     def __init__(self, filepath, name, source, color):
@@ -32,7 +29,7 @@ class KmlWriter:
         self.name = name
         self.color = color
 
-        now = datetime.now().isoformat(' ', timespec='minutes')
+        now = datetime.now().isoformat(" ", timespec="minutes")
         self._fd.write(f"""<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://earth.google.com/kml/2.2">
 <Document>
@@ -43,7 +40,7 @@ class KmlWriter:
       </Icon>
     </IconStyle>
   </Style>
-  <n>{name}</n>
+  <name>{name}</name>
   <visibility>1</visibility>
   <ExtendedData xmlns:mwm="https://omaps.app">
     <mwm:name>
@@ -74,18 +71,17 @@ class KmlWriter:
 </kml>""")
             self._fd.close()
 
-    def writeStation(self, price, update_time, lon, lat, vending):
+    def writeStation(self, label, update_time, lon, lat, description):
+        time_tag = f"\n    <TimeStamp><when>{update_time}</when></TimeStamp>" if update_time else ""
         self._fd.write(f"""  <Placemark>
-    <n>{price}</n>
-    <TimeStamp><when>{update_time}</when></TimeStamp>
+    <name>{label}</name>{time_tag}
     <styleUrl>#placemark-{self.color}</styleUrl>
     <Point><coordinates>{lon},{lat}</coordinates></Point>
     <ExtendedData xmlns:mwm="https://omaps.app">
-      <mwm:name><mwm:lang code="default">{price}</mwm:lang></mwm:name>
+      <mwm:name><mwm:lang code="default">{label}</mwm:lang></mwm:name>
       <mwm:description>
-        <mwm:lang code="default">Automate: {vending}</mwm:lang>
-        <mwm:lang code="it">Modalità: {vending}</mwm:lang>
-        <mwm:lang code="es">Modo: {vending}</mwm:lang>
+        <mwm:lang code="default">{description}</mwm:lang>
+        <mwm:lang code="it">{description}</mwm:lang>
       </mwm:description>
       <mwm:icon>Gas</mwm:icon>
     </ExtendedData>
@@ -94,7 +90,7 @@ class KmlWriter:
 
 
 # ---------------------------------------------------------------------------
-# Defining macro-categories and subcategories for multi-file GPX
+# Macro-categorie, sottocategorie e normalizzazione carburanti
 # ---------------------------------------------------------------------------
 
 MACRO_CATEGORY = {
@@ -130,37 +126,71 @@ SUBCATEGORY_COLORS = {
         "Gasolio":          COLOR_HEX["yellow"],
         "Gasolio Speciale": COLOR_HEX["orange"],
     },
-    "GPL": {
-        "GPL":              COLOR_HEX["blue"],
-    },
-    "Metano": {
-        "Metano / GNL":     COLOR_HEX["white"],
-    },
-    "HVO": {
-        "HVO":              COLOR_HEX["orange"],
-    },
-    "Idrogeno": {
-        "Idrogeno":         COLOR_HEX["purple"],
-    },
-    "Elettrico": {
-        "Elettrico":        COLOR_HEX["red"],
-    },
-    "Altro": {
-        "Altro":            COLOR_HEX["yellow"],
-    },
+    "GPL":       {"GPL": COLOR_HEX["blue"]},
+    "Metano":    {"Metano / GNL": COLOR_HEX["white"]},
+    "HVO":       {"HVO": COLOR_HEX["orange"]},
+    "Idrogeno":  {"Idrogeno": COLOR_HEX["purple"]},
+    "Elettrico": {"Elettrico": COLOR_HEX["red"]},
+    "Altro":     {"Altro": COLOR_HEX["yellow"]},
 }
 
-FUEL_MAP = [
-    (["v-power",  "excellium 9", "supreme ben", "especial ben",
-      "ultimate", "momentum", "evo ben", "racing"], "Benzina Speciale"),
-    (["benzina", "super sp", "super 95", "super 98", "gasolio senza", "sp95", "sp98"], "Benzina"),
-    (["v-power d", "excellium d", "supreme d", "blue diesel", "iq diesel",
-      "energy diesel", "excelium d", "oro", "premium", "prestazional",
-      "speciale", "artic", "alpin", "invernale", "hvo diesel"], "Gasolio Speciale"),
-    (["gasolio", "diesel", "blu", "gasol"], "Gasolio"),
+FUEL_EXACT = {
+    "benzina": "Benzina",
+    "blue super": "Benzina Speciale",
+    "benzina speciale": "Benzina Speciale",
+    "benzina speciale 98 ottani": "Benzina Speciale",
+    "benzina wr 100": "Benzina Speciale",
+    "benzina shell v power": "Benzina Speciale",
+    "benzina energy 98 ottani": "Benzina Speciale",
+    "benzina plus 98": "Benzina Speciale",
+    "benzina 100 ottani": "Benzina Speciale",
+    "benzina 102 ottani": "Benzina Speciale",
+    "hiq perform b100 ottani": "Benzina Speciale",
+    "verde speciale": "Benzina Speciale",
+    "gasolio": "Gasolio",
+    "gasolio artico": "Gasolio",
+    "gasolio alpino": "Gasolio",
+    "gasolio gelo": "Gasolio",
+    "gasolio artico igloo": "Gasolio",
+    "blue diesel": "Gasolio Speciale",
+    "blu diesel alpino": "Gasolio Speciale",
+    "supreme diesel": "Gasolio Speciale",
+    "hi-q diesel": "Gasolio Speciale",
+    "hiq perform+": "Gasolio Speciale",
+    "gasolio speciale": "Gasolio Speciale",
+    "gasolio premium": "Gasolio Speciale",
+    "diesel shell v power": "Gasolio Speciale",
+    "v-power diesel": "Gasolio Speciale",
+    "dieselmax": "Gasolio Speciale",
+    "excellium diesel": "Gasolio Speciale",
+    "s-diesel": "Gasolio Speciale",
+    "gasolio oro diesel": "Gasolio Speciale",
+    "gasolio energy d": "Gasolio Speciale",
+    "gasolio ecoplus": "Gasolio Speciale",
+    "gasolio plus": "Gasolio Speciale",
+    "gasolio prestazionale": "Gasolio Speciale",
+    "f101": "Gasolio Speciale",
+    "f-101": "Gasolio Speciale",
+    "e-diesel": "Gasolio Speciale",
+    "gp diesel": "Gasolio Speciale",
+    "gpl": "GPL",
+    "metano": "Metano / GNL",
+    "l-gnc": "Metano / GNL",
+    "gnl": "Metano / GNL",
+    "hvo": "HVO",
+}
+
+FUEL_KEYWORDS = [
+    (["hvo"], "HVO"),
+    (["v-power", "excellium 9", "supreme ben", "especial ben",
+      "ultimate", "momentum", "evo ben", "racing", "100 ottani", "98 ottani"], "Benzina Speciale"),
+    (["benzina", "super sp", "super 95", "super 98", "sp95", "sp98"], "Benzina"),
+    (["v-power d", "excellium d", "supreme d", "blue diesel", "blu diesel",
+      "hi-q diesel", "hiq", "energy d", "oro", "premium", "prestazional",
+      "speciale", "plus", "ecoplus", "dieselmax", "f101", "f-101", "e-diesel"], "Gasolio Speciale"),
+    (["gasolio", "diesel", "gasol"], "Gasolio"),
     (["gpl", "autogas", "lpg"], "GPL"),
     (["metano", "gnl", "gnc", "cng", "lng"], "Metano / GNL"),
-    (["hvo"], "HVO"),
     (["idrogeno", "hydrogen", "h2"], "Idrogeno"),
     (["elettr", "electric", "ev ", "ricaric"], "Elettrico"),
 ]
@@ -168,8 +198,10 @@ FUEL_MAP = [
 
 def normalize_fuel(fuel_raw):
     """Normalizza il nome grezzo del carburante in una sottocategoria standard."""
-    fuel_lower = fuel_raw.lower()
-    for keywords, category in FUEL_MAP:
+    fuel_lower = fuel_raw.strip().lower()
+    if fuel_lower in FUEL_EXACT:
+        return FUEL_EXACT[fuel_lower]
+    for keywords, category in FUEL_KEYWORDS:
         if any(kw in fuel_lower for kw in keywords):
             return category
     return "Altro"
@@ -193,17 +225,14 @@ class GpxMultiWriter:
         self.close()
         return False
 
-    def writeStation(self, label, dt_iso, lon, lat, vending, fuel_raw, color=None):
-        """Accumula il waypoint nella macro-categoria corretta, supportando il colore dinamico."""
-        subcategory = normalize_fuel(fuel_raw)
+    def writeStation(self, label, dt_iso, lon, lat, description, subcategory, color=None):
         macro = MACRO_CATEGORY.get(subcategory, "Altro")
         if macro not in self._data:
             self._data[macro] = []
-        self._data[macro].append((lat, lon, label, subcategory, vending, dt_iso, color))
+        self._data[macro].append((lat, lon, label, subcategory, description, dt_iso, color))
 
     def close(self):
-        """Scrive un file GPX per ogni macro-categoria."""
-        now = datetime.now().isoformat(' ', timespec='minutes')
+        now = datetime.now().isoformat(" ", timespec="minutes")
         files_written = []
 
         for macro, waypoints in self._data.items():
@@ -225,16 +254,17 @@ class GpxMultiWriter:
     <desc>Generated from {self.source} data on {now}</desc>
   </metadata>
 """)
-                # Color-managed waypoints
-                for lat, lon, label, subcategory, vending, dt_iso, dynamic_color in waypoints:
-                    # If dynamic_color is passed, use that (gradient), otherwise use the default
-                    color_hex = dynamic_color if dynamic_color else subcategory_colors.get(subcategory, MACRO_COLOR.get(macro, COLOR_HEX["yellow"]))
-
+                for lat, lon, label, subcategory, description, dt_iso, dynamic_color in waypoints:
+                    color_hex = (
+                        dynamic_color
+                        if dynamic_color
+                        else subcategory_colors.get(subcategory, MACRO_COLOR.get(macro, COLOR_HEX["yellow"]))
+                    )
                     time_tag = f"\n    <time>{dt_iso}</time>" if dt_iso else ""
                     fd.write(f"""  <wpt lat="{lat}" lon="{lon}">
     <name>{label}</name>{time_tag}
     <type>{subcategory}</type>
-    <desc>Modalità: {vending} / Modo: {vending}</desc>
+    <desc>{description}</desc>
     <extensions>
       <osmand:color>{color_hex}</osmand:color>
       <osmand:icon>fuel</osmand:icon>
@@ -243,7 +273,6 @@ class GpxMultiWriter:
   </wpt>
 """)
 
-                # OsmAnd Groups
                 fd.write("  <extensions>\n    <osmand:points_groups>\n")
                 for subcat, color_hex in subcategory_colors.items():
                     if subcat in used_subcategories:
@@ -260,7 +289,7 @@ class GpxMultiWriter:
 
 class GpxWriter:
     """
-    Write a gas prices GPX file with OsmAnd waypoint groups.
+    Scrive un file GPX unico con gruppi di waypoint OsmAnd.
     """
 
     GROUPS = {
@@ -270,7 +299,7 @@ class GpxWriter:
         "Gasolio Speciale": (COLOR_HEX["orange"], "fuel"),
         "GPL":              (COLOR_HEX["blue"],   "fuel"),
         "Metano / GNL":     (COLOR_HEX["white"],  "fuel"),
-        "HVO":              (COLOR_HEX["purple"], "fuel"),
+        "HVO":              (COLOR_HEX["orange"], "fuel"),
         "Idrogeno":         (COLOR_HEX["purple"], "fuel"),
         "Elettrico":        (COLOR_HEX["red"],    "fuel"),
         "Altro":            (COLOR_HEX["yellow"], "fuel"),
@@ -290,15 +319,14 @@ class GpxWriter:
         self.close()
         return False
 
-    def writeStation(self, label, dt_iso, lon, lat, vending, fuel_raw, color=None):
-        category = normalize_fuel(fuel_raw)
-        self._waypoints.append((lat, lon, label, category, vending, dt_iso, color))
+    def writeStation(self, label, dt_iso, lon, lat, description, subcategory, color=None):
+        self._waypoints.append((lat, lon, label, subcategory, description, dt_iso, color))
 
     def close(self):
         if self._fd.closed:
             return
 
-        now = datetime.now().isoformat(' ', timespec='minutes')
+        now = datetime.now().isoformat(" ", timespec="minutes")
         used_groups = {wp[3] for wp in self._waypoints}
 
         self._fd.write(f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -311,13 +339,17 @@ class GpxWriter:
   </metadata>
 """)
 
-        for lat, lon, label, category, vending, dt_iso, dynamic_color in self._waypoints:
-            color_hex = dynamic_color if dynamic_color else self.GROUPS.get(category, (COLOR_HEX["yellow"], "fuel"))[0]
+        for lat, lon, label, subcategory, description, dt_iso, dynamic_color in self._waypoints:
+            color_hex = (
+                dynamic_color
+                if dynamic_color
+                else self.GROUPS.get(subcategory, (COLOR_HEX["yellow"], "fuel"))[0]
+            )
             time_tag = f"\n    <time>{dt_iso}</time>" if dt_iso else ""
             self._fd.write(f"""  <wpt lat="{lat}" lon="{lon}">
     <name>{label}</name>{time_tag}
-    <type>{category}</type>
-    <desc>Modalità: {vending}</desc>
+    <type>{subcategory}</type>
+    <desc>{description}</desc>
     <extensions>
       <osmand:color>{color_hex}</osmand:color>
       <osmand:icon>fuel</osmand:icon>

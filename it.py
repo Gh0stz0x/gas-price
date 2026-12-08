@@ -1,266 +1,248 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 
+import csv
+import html
+import io
+import json
+import os
+from datetime import datetime
+from itertools import groupby
+
 import click
 import requests
-import os
-import os.path
-import csv
+
 import writer
-import html
+
+URL_ANAGRAFICA = "https://www.mimit.gov.it/images/exportCSV/anagrafica_impianti_attivi.csv"
+URL_PREZZI = "https://www.mimit.gov.it/images/exportCSV/prezzo_alle_8.csv"
+SOURCE_LABEL = "Mimit"
+
 
 # ---------------------------------------------------------------------------
-# Utility
+# Utility & Parsing robusto
 # ---------------------------------------------------------------------------
 
 def clean_filename(name):
-    """Pulisce il nome per usarlo come filename."""
     return "".join([c if c.isalnum() else "_" for c in name]).lower()
 
-def get_clean_reader(content_lines):
-    """Rileva header e delimitatore (| o ;) e restituisce un DictReader."""
-    start_index = 0
-    delim = ';'
-    for i, line in enumerate(content_lines[:10]):
-        if "idImpianto" in line:
-            start_index = i
-            delim = '|' if '|' in line else ';'
+
+def get_kml_color(subcategory):
+    mapping = {
+        "Benzina": "green",
+        "Benzina Speciale": "cyan",
+        "Gasolio": "yellow",
+        "Gasolio Speciale": "orange",
+        "GPL": "blue",
+        "Metano / GNL": "white",
+        "HVO": "orange",
+        "Idrogeno": "purple",
+        "Elettrico": "red",
+    }
+    return mapping.get(subcategory, "yellow")
+
+
+def open_mimit_stream(source_path_or_url):
+    """
+    Apre un file locale o scarica da URL in streaming, saltando la riga
+    di commento iniziale e l'header, usando quoting=csv.QUOTE_NONE per
+    evitare rotture dovute a virgolette o caratteri '|' sporchi nei nomi.
+    """
+    if os.path.exists(source_path_or_url):
+        raw_fp = open(source_path_or_url, "rb")
+        text_stream = io.TextIOWrapper(raw_fp, encoding="utf-8", errors="replace", newline="")
+    else:
+        resp = requests.get(source_path_or_url, stream=True, timeout=30)
+        resp.raise_for_status()
+        resp.raw.decode_content = True
+        text_stream = io.TextIOWrapper(resp.raw, encoding="utf-8", errors="replace", newline="")
+
+    # Cerca la riga header contenente "idImpianto" nelle prime 5 righe
+    delim = "|"
+    for _ in range(5):
+        line = text_stream.readline()
+        if not line:
             break
-    return csv.DictReader(content_lines[start_index:], delimiter=delim)
+        if "idImpianto" in line:
+            delim = "|" if "|" in line else ";"
+            break
 
-def get_fuel_color(fuel_raw):
-    """Assegna un colore in base al tipo di carburante (usato solo per KML)."""
-    fuel_lower = fuel_raw.lower()
-    if "benzina" in fuel_lower:                           return "green"
-    elif "gpl" in fuel_lower:                             return "blue"
-    elif "metano" in fuel_lower or "gnl" in fuel_lower:   return "white"
-    elif "blue" in fuel_lower or "special" in fuel_lower: return "cyan"
-    elif "hvo" in fuel_lower:                             return "orange"
-    elif "idrogeno" in fuel_lower:                        return "purple"
-    elif "elettr" in fuel_lower:                          return "red"
-    else:                                                 return "yellow"
+    reader = csv.reader(text_stream, delimiter=delim, quoting=csv.QUOTE_NONE)
+    return text_stream, reader
 
-def is_valid_price(price_str):
-    """Restituisce True se il prezzo è plausibile (0.01 – 5.00 €)."""
+
+def load_osm_corrections(osm_map_path):
+    """Carica la mappa di correzione {idImpianto: {"lat": ..., "lon": ...}} generata da align_osm.py."""
+    if not osm_map_path:
+        return {}
+    if not os.path.exists(osm_map_path):
+        raise click.ClickException(f"File mappa OSM non trovato: {osm_map_path}")
+    with open(osm_map_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def read_stations(stations_source, osm_corrections=None):
+    """
+    Legge l'anagrafica MIMIT in modo posizionale sicuro:
+    - row[0]  -> idImpianto
+    - row[2]  -> Bandiera (se disponibile)
+    - row[-2] -> Latitudine
+    - row[-1] -> Longitudine
+    Se presente osm_corrections, sostituisce le coordinate con quelle riallineate a OSM.
+    """
+    osm_corrections = osm_corrections or {}
+    stream, rows = open_mimit_stream(stations_source)
+    stations = {}
+    corrected_count = 0
+
     try:
-        p = float(price_str.replace(',', '.'))
-        return 0.01 <= p <= 5.00
-    except (ValueError, TypeError):
-        return False
-
-# ---------------------------------------------------------------------------
-# Core parsing
-# ---------------------------------------------------------------------------
-
-def parse_mimit_kml(price_reader, impianti, out_dir):
-    """Genera un file KML per ogni tipo di carburante (comportamento originale)."""
-    os.makedirs(out_dir, exist_ok=True)
-    active_writers = {}
-    processed = 0
-    skipped = 0
-
-    print("Modalità KML — un file per tipo di carburante...")
-
-    for row in price_reader:
-        id_imp = row.get('idImpianto')
-        if id_imp not in impianti:
-            continue
-
-        info     = impianti[id_imp]
-        fuel_raw = row.get('descCarburante', 'Unknown').strip()
-        price    = row.get('prezzo', '0')
-        is_self  = "Self" if row.get('isSelf') == '1' else "Servito"
-
-        # Coordinate
-        try:
-            lat = float(str(info['lat']).replace(',', '.'))
-            lon = float(str(info['lon']).replace(',', '.'))
-            if lat == 0 or lon == 0:
-                skipped += 1
+        for row in rows:
+            if len(row) < 5:
                 continue
-        except (ValueError, TypeError):
-            skipped += 1
-            continue
-
-        # Prezzo
-        if not is_valid_price(price):
-            skipped += 1
-            continue
-
-        # Data
-        raw_date = row.get('dtComu', '')
-        try:
-            d_p, t_p = raw_date.split(' ')
-            d, m, y  = d_p.split('/')
-            dt_iso   = f"{y}-{m}-{d}T{t_p}Z"
-        except (ValueError, AttributeError):
-            dt_iso = ""
-
-        # Writer KML
-        if fuel_raw not in active_writers:
-            fname = f"{clean_filename(fuel_raw)}.kml"
-            color = get_fuel_color(fuel_raw)
-            active_writers[fuel_raw] = writer.KmlWriter(
-                os.path.join(out_dir, fname),
-                f"Italy - {fuel_raw}",
-                "Mimit",
-                color
-            )
-
-        brand = html.escape(info.get('brand', 'Unknown'))
-        label = html.escape(f"{price} - {fuel_raw} ({brand})")
-        active_writers[fuel_raw].writeStation(label, dt_iso, lon, lat, is_self)
-        processed += 1
-
-    for w in active_writers.values():
-        w.close()
-
-    print(f"Completato! Creati {len(active_writers)} file KML.")
-    print(f"Record elaborati: {processed}  |  Saltati: {skipped}")
-
-
-def parse_mimit_gpx(price_reader, impianti, out_dir):
-    """Genera un singolo file GPX con gruppi OsmAnd per tipo di carburante."""
-    os.makedirs(out_dir, exist_ok=True)
-    processed = 0
-    skipped = 0
-
-    print("Modalità GPX — file unico con gruppi OsmAnd...")
-
-    gpx_path = os.path.join(out_dir, "italy_carburanti.gpx")
-    gpx = writer.GpxWriter(gpx_path, "Italy - Carburanti", "Mimit")
-
-    for row in price_reader:
-        id_imp = row.get('idImpianto')
-        if id_imp not in impianti:
-            continue
-
-        info     = impianti[id_imp]
-        fuel_raw = row.get('descCarburante', 'Unknown').strip()
-        price    = row.get('prezzo', '0')
-        is_self  = "Self" if row.get('isSelf') == '1' else "Servito"
-
-        # Coordinate
-        try:
-            lat = float(str(info['lat']).replace(',', '.'))
-            lon = float(str(info['lon']).replace(',', '.'))
-            if lat == 0 or lon == 0:
-                skipped += 1
+            station_id = row[0].strip()
+            if not station_id:
                 continue
-        except (ValueError, TypeError):
-            skipped += 1
-            continue
 
-        # Prezzo
-        if not is_valid_price(price):
-            skipped += 1
-            continue
+            # Se abbiamo la coordinata corretta da OpenStreetMap, usiamo quella
+            if station_id in osm_corrections:
+                lat = float(osm_corrections[station_id]["lat"])
+                lon = float(osm_corrections[station_id]["lon"])
+                corrected_count += 1
+            else:
+                try:
+                    lat = float(row[-2].replace(",", "."))
+                    lon = float(row[-1].replace(",", "."))
+                except (ValueError, IndexError):
+                    continue
 
-        # Data
-        raw_date = row.get('dtComu', '')
-        try:
-            d_p, t_p = raw_date.split(' ')
-            d, m, y  = d_p.split('/')
-            dt_iso   = f"{y}-{m}-{d}T{t_p}Z"
-        except (ValueError, AttributeError):
-            dt_iso = ""
+            if lat == 0 or lon == 0:
+                continue
 
-        brand = html.escape(info.get('brand', 'Unknown'))
-        label = html.escape(f"{price} - {fuel_raw} ({brand})")
-        gpx.writeStation(label, dt_iso, lon, lat, is_self, fuel_raw)
-        processed += 1
+            brand = row[2].strip() if len(row) > 2 and row[2].strip() else "Unknown"
+            stations[station_id] = {
+                "lat": lat,
+                "lon": lon,
+                "brand": brand,
+            }
+    finally:
+        stream.close()
 
-    gpx.close()
-
-    print(f"Completato! File GPX: {gpx_path}")
-    print(f"Record elaborati: {processed}  |  Saltati: {skipped}")
+    return stations, corrected_count
 
 
-def parse_mimit_gpx_multi(price_reader, impianti, out_dir):
+def parse_dt_iso(raw_date):
+    try:
+        dt = datetime.strptime(raw_date.strip(), "%d/%m/%Y %H:%M:%S")
+        return dt.isoformat() + "Z"
+    except (ValueError, AttributeError):
+        return ""
+
+
+def iter_deduplicated_stations(prices_source, stations):
     """
-    Genera un file GPX separato per ogni macro-categoria di carburante:
-      - italy_benzina.gpx      (Benzina + Benzina Speciale)
-      - italy_gasolio.gpx      (Gasolio + Gasolio Speciale)
-      - italy_metano.gpx       (Metano / GNL)
-      - italy_gpl.gpx          (GPL)
-      - italy_hvo.gpx          (HVO)
-      - italy_idrogeno.gpx     (Idrogeno)
-      - italy_elettrico.gpx    (Elettrico)
-      - italy_altro.gpx        (non classificato)
+    Legge i prezzi in streaming, li raggruppa per idImpianto (il CSV MIMIT è
+    ordinato per idImpianto) e per ciascuna sottocategoria di carburante
+    deduplica Self e Servito mantenendo il prezzo migliore, ma conservando
+    entrambi i prezzi nella descrizione.
     """
-    os.makedirs(out_dir, exist_ok=True)
-    processed = 0
-    skipped = 0
+    stream, rows = open_mimit_stream(prices_source)
+    stats = {"processed": 0, "skipped": 0}
 
-    print("Modalità GPX Multi — un file per macro-categoria...")
-
-    gpx_multi = writer.GpxMultiWriter(out_dir, "Mimit")
-
-    for row in price_reader:
-        id_imp = row.get('idImpianto')
-        if id_imp not in impianti:
-            continue
-
-        info     = impianti[id_imp]
-        fuel_raw = row.get('descCarburante', 'Unknown').strip()
-        price    = row.get('prezzo', '0')
-        is_self  = "Self" if row.get('isSelf') == '1' else "Servito"
-
-        # Coordinate
-        try:
-            lat = float(str(info['lat']).replace(',', '.'))
-            lon = float(str(info['lon']).replace(',', '.'))
-            if lat == 0 or lon == 0:
-                skipped += 1
+    try:
+        valid_rows = (r for r in rows if len(r) >= 5)
+        for station_id, station_rows in groupby(valid_rows, key=lambda r: r[0].strip()):
+            info = stations.get(station_id)
+            if info is None:
                 continue
-        except (ValueError, TypeError):
-            skipped += 1
-            continue
 
-        # Prezzo
-        if not is_valid_price(price):
-            skipped += 1
-            continue
+            grouped_fuels = {}
 
-        # Data
-        raw_date = row.get('dtComu', '')
-        try:
-            d_p, t_p = raw_date.split(' ')
-            d, m, y  = d_p.split('/')
-            dt_iso   = f"{y}-{m}-{d}T{t_p}Z"
-        except (ValueError, AttributeError):
-            dt_iso = ""
+            for row in station_rows:
+                fuel_raw = row[1].strip()
+                price_str = row[2].strip().replace(",", ".")
+                is_self = row[3].strip() == "1"
+                raw_date = row[4].strip()
 
-        brand = html.escape(info.get('brand', 'Unknown'))
-        label = html.escape(f"{price} - {fuel_raw} ({brand})")
-        gpx_multi.writeStation(label, dt_iso, lon, lat, is_self, fuel_raw)
-        processed += 1
+                try:
+                    price_val = float(price_str)
+                except ValueError:
+                    stats["skipped"] += 1
+                    continue
 
-    files_written = gpx_multi.close()
+                # Controllo plausibilità prezzo (0.01 - 5.00 EUR)
+                if not (0.01 <= price_val <= 5.00):
+                    stats["skipped"] += 1
+                    continue
 
-    print(f"Completato! File GPX creati:")
-    for fname, count in sorted(files_written, key=lambda x: -x[1]):
-        print(f"  {fname}  ({count} waypoint)")
-    print(f"Record elaborati: {processed}  |  Saltati: {skipped}")
+                subcat = writer.normalize_fuel(fuel_raw)
+                dt_iso = parse_dt_iso(raw_date)
+                mode_label = "Self" if is_self else "Servito"
+
+                entry = grouped_fuels.get(subcat)
+                if entry is None:
+                    grouped_fuels[subcat] = {
+                        "best_price": price_val,
+                        "best_raw": f"{price_val:.3f}",
+                        "best_mode": mode_label,
+                        "self_price": f"{price_val:.3f}" if is_self else None,
+                        "serv_price": f"{price_val:.3f}" if not is_self else None,
+                        "fuel_raw": fuel_raw,
+                        "dt_iso": dt_iso,
+                    }
+                else:
+                    if is_self:
+                        if entry["self_price"] is None or price_val < float(entry["self_price"]):
+                            entry["self_price"] = f"{price_val:.3f}"
+                    else:
+                        if entry["serv_price"] is None or price_val < float(entry["serv_price"]):
+                            entry["serv_price"] = f"{price_val:.3f}"
+
+                    if price_val < entry["best_price"]:
+                        entry["best_price"] = price_val
+                        entry["best_raw"] = f"{price_val:.3f}"
+                        entry["best_mode"] = mode_label
+                        entry["fuel_raw"] = fuel_raw
+                        if dt_iso:
+                            entry["dt_iso"] = dt_iso
+
+            brand_esc = html.escape(info["brand"])
+            for subcat, data in grouped_fuels.items():
+                label = html.escape(f"{data['best_raw']} - {data['fuel_raw']} ({info['brand']})")
+                desc_parts = [f"Brand: {brand_esc}", f"Migliore: {data['best_mode']}"]
+                if data["self_price"]:
+                    desc_parts.append(f"Self: {data['self_price']} €")
+                if data["serv_price"]:
+                    desc_parts.append(f"Servito: {data['serv_price']} €")
+                description = html.escape(" | ".join(desc_parts))
+
+                stats["processed"] += 1
+                yield {
+                    "lat": info["lat"],
+                    "lon": info["lon"],
+                    "label": label,
+                    "description": description,
+                    "subcategory": subcat,
+                    "dt_iso": data["dt_iso"],
+                }
+    finally:
+        stream.close()
+
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 @click.command()
-@click.option("-i", "file_in",  default=None, help="File CSV locale dei prezzi (es. prezzo_alle_8.csv)")
-@click.option("-o", "out",      default=".",  help="Directory di output")
-@click.option("-f", "fmt",      default=None,
-              type=click.Choice(["kml", "gpx", "gpx-multi"], case_sensitive=False),
-              help=(
-                  "Formato di output:\n"
-                  "  kml       → un file KML per tipo di carburante\n"
-                  "  gpx       → un file GPX unico con gruppi OsmAnd\n"
-                  "  gpx-multi → un file GPX per macro-categoria (benzina, gasolio, metano, gpl...)"
-              ))
-def main(file_in, out, fmt):
-
-    # Se il formato non è stato passato da CLI, chiedi interattivamente
+@click.option("-s", "stations_in", default=None, help="CSV anagrafica locale (default: scarica online)")
+@click.option("-p", "-i", "prices_in", default=None, help="CSV prezzi locale (default: scarica online)")
+@click.option("-m", "--osm-map", "osm_map", default=None, help="JSON coordinate riallineate da align_osm.py")
+@click.option("-o", "out", default=".", help="Directory di output")
+@click.option(
+    "-f", "fmt", default=None,
+    type=click.Choice(["kml", "gpx", "gpx-multi"], case_sensitive=False),
+    help="Formato output: kml | gpx | gpx-multi"
+)
+def main(stations_in, prices_in, osm_map, out, fmt):
     if fmt is None:
         fmt = click.prompt(
             "Formato di output",
@@ -268,55 +250,72 @@ def main(file_in, out, fmt):
             default="gpx-multi"
         )
 
-    URL_ANAGRAFICA = "https://www.mimit.gov.it/images/exportCSV/anagrafica_impianti_attivi.csv"
-    URL_PREZZI     = "https://www.mimit.gov.it/images/exportCSV/prezzo_alle_8.csv"
+    osm_corrections = load_osm_corrections(osm_map)
+    if osm_corrections:
+        print(f"Caricate {len(osm_corrections)} correzioni coordinate OpenStreetMap.")
 
-    # 1. Carica anagrafica impianti
-    print("Scarico anagrafica impianti...")
-    try:
-        r = requests.get(URL_ANAGRAFICA, timeout=20)
-        lines = r.content.decode('latin-1', errors='ignore').splitlines()
-        reader = get_clean_reader(lines)
-        impianti = {
-            row['idImpianto']: {
-                'lat':   row.get('Latitudine'),
-                'lon':   row.get('Longitudine'),
-                'brand': row.get('Bandiera', 'Unknown')
-            }
-            for row in reader if row.get('idImpianto')
-        }
-        print(f"Impianti caricati: {len(impianti)}")
-    except Exception as e:
-        print(f"Errore nel caricamento anagrafica: {e}")
-        return
+    stations_src = stations_in if stations_in else URL_ANAGRAFICA
+    prices_src = prices_in if prices_in else URL_PREZZI
 
-    # 2. Scegli funzione di parsing
+    print("Caricamento anagrafica impianti...")
+    stations, corrected = read_stations(stations_src, osm_corrections)
+    print(f"Impianti validi: {len(stations)} (coordinate riallineate da OSM: {corrected})")
+
+    os.makedirs(out, exist_ok=True)
     fmt_lower = fmt.lower()
+    records = iter_deduplicated_stations(prices_src, stations)
+
     if fmt_lower == "gpx-multi":
-        parse_fn = parse_mimit_gpx_multi
+        print("Generazione GPX Multi-file (un file per macro-categoria)...")
+        with writer.GpxMultiWriter(out, SOURCE_LABEL) as gpx_multi:
+            count = 0
+            for item in records:
+                gpx_multi.writeStation(
+                    item["label"], item["dt_iso"], item["lon"], item["lat"],
+                    item["description"], item["subcategory"]
+                )
+                count += 1
+            files_written = gpx_multi.close()
+
+        print(f"Completato! Waypoint deduplicati scritti: {count}")
+        for fname, wp_count in sorted(files_written, key=lambda x: -x[1]):
+            print(f"  {fname} ({wp_count} waypoint)")
+
     elif fmt_lower == "gpx":
-        parse_fn = parse_mimit_gpx
-    else:
-        parse_fn = parse_mimit_kml
+        print("Generazione GPX singolo con gruppi OsmAnd...")
+        gpx_path = os.path.join(out, "italy_carburanti.gpx")
+        with writer.GpxWriter(gpx_path, "Italy - Carburanti", SOURCE_LABEL) as gpx:
+            count = 0
+            for item in records:
+                gpx.writeStation(
+                    item["label"], item["dt_iso"], item["lon"], item["lat"],
+                    item["description"], item["subcategory"]
+                )
+                count += 1
+        print(f"Completato! File: {gpx_path} ({count} waypoint)")
 
-    # 3. Carica prezzi (locale o online)
-    if file_in:
-        print(f"Leggo file locale: {file_in}")
-        try:
-            with open(file_in, 'r', encoding='utf-8', errors='ignore') as f:
-                price_reader = get_clean_reader(f.readlines())
-                parse_fn(price_reader, impianti, out)
-        except Exception as e:
-            print(f"Errore nella lettura del file locale: {e}")
     else:
-        print("Scarico prezzi online...")
+        print("Generazione KML (un file per sottocategoria)...")
+        writers = {}
+        count = 0
         try:
-            r = requests.get(URL_PREZZI, timeout=20)
-            lines = r.content.decode('latin-1', errors='ignore').splitlines()
-            price_reader = get_clean_reader(lines)
-            parse_fn(price_reader, impianti, out)
-        except Exception as e:
-            print(f"Errore nel download prezzi: {e}")
+            for item in records:
+                subcat = item["subcategory"]
+                if subcat not in writers:
+                    fname = f"{clean_filename(subcat)}.kml"
+                    color = get_kml_color(subcat)
+                    writers[subcat] = writer.KmlWriter(
+                        os.path.join(out, fname), f"Italy - {subcat}", SOURCE_LABEL, color
+                    )
+                writers[subcat].writeStation(
+                    item["label"], item["dt_iso"], item["lon"], item["lat"], item["description"]
+                )
+                count += 1
+        finally:
+            for w in writers.values():
+                w.close()
+        print(f"Completato! Creati {len(writers)} file KML ({count} waypoint).")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
